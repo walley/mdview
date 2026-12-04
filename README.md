@@ -4,21 +4,6 @@ A tiny console markdown viewer written in Rust. It renders a markdown file to
 your terminal — colored headings, real bold/italic, bordered tables, and text
 that wraps to fit the width of your window.
 
-```console
-$ mdview README.md
-```
-
-```
-mdview Test Document
-...
-┌──────────┬────────────┬────────┬──────────────────┐
-│ Name     │ Language   │  Stars │ Notes            │
-╞══════════╪════════════╪════════╪══════════════════╡
-│ mdview   │ Rust       │    133 │ A console viewer │
-├──────────┼────────────┼────────┼──────────────────┤
-│ opencode │ TypeScript │    415 │ coding agent     │
-└──────────┴────────────┴────────┴──────────────────┘
-```
 
 ## Features
 
