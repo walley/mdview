@@ -81,43 +81,106 @@ impl Block {
 }
 
 /// Wrap styled runs into lines of at most `width`, breaking on whitespace.
-/// Words wider than `width` are split.
+/// Words are kept whole; only words wider than `width` are split.
 fn wrap_runs(runs: &[Styled], width: usize) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut cur: Vec<Styled> = Vec::new();
     let mut cur_w = 0usize;
     let mut space: Vec<Styled> = Vec::new();
     let mut space_w = 0usize;
+    // Current word: kept separate so it can move to the next line whole.
+    let mut word: Vec<Styled> = Vec::new();
+    let mut word_w = 0usize;
+
+    let flush_line = |lines: &mut Vec<Line>, cur: &mut Vec<Styled>, cur_w: &mut usize| {
+        if !cur.is_empty() {
+            lines.push(Line {
+                runs: std::mem::take(cur),
+            });
+            *cur_w = 0;
+        }
+    };
 
     for run in runs {
         for ch in run.text.chars() {
             let cw = char_display_w(ch);
             if ch == ' ' || ch == '\t' {
-                space.push(Styled::new(&ch.to_string(), run.style));
-                space_w += cw;
+                if word.is_empty() {
+                    // No word pending: whitespace attaches to the current line.
+                    space.push(Styled::new(&ch.to_string(), run.style));
+                    space_w += cw;
+                } else {
+                    // End of a word: commit word + trailing whitespace to the line.
+                    for s in word.drain(..) {
+                        cur.push(s);
+                    }
+                    cur_w += word_w;
+                    word_w = 0;
+                    space.push(Styled::new(&ch.to_string(), run.style));
+                    space_w += cw;
+                }
                 continue;
             }
-            if cur_w + space_w + cw > width && !cur.is_empty() {
-                lines.push(Line {
-                    runs: std::mem::take(&mut cur),
-                });
-                cur_w = 0;
-                space.clear();
+
+            if word.is_empty() {
+                // Starting a new word: flush the line if it won't fit.
+                if cur_w + space_w + cw > width && !cur.is_empty() {
+                    flush_line(&mut lines, &mut cur, &mut cur_w);
+                    space.clear();
+                    space_w = 0;
+                }
+                for s in space.drain(..) {
+                    cur.push(s);
+                }
+                cur_w += space_w;
                 space_w = 0;
             }
-            if cur_w + cw > width && !cur.is_empty() {
-                lines.push(Line {
-                    runs: std::mem::take(&mut cur),
-                });
-                cur_w = 0;
+
+            // The word outgrew the current line: move it to a fresh line.
+            if cur_w + word_w > width && !cur.is_empty() && word_w <= width {
+                flush_line(&mut lines, &mut cur, &mut cur_w);
             }
-            for s in space.drain(..) {
-                cur.push(s);
+
+            // Add the char to the current word.
+            word.push(Styled::new(&ch.to_string(), run.style));
+            word_w += cw;
+
+            // A word too wide for the line is split at the width boundary.
+            if word_w > width && !cur.is_empty() {
+                // Move the overlong word to a fresh line first.
+                flush_line(&mut lines, &mut cur, &mut cur_w);
             }
-            cur_w += space_w;
-            space_w = 0;
-            cur.push(Styled::new(&ch.to_string(), run.style));
-            cur_w += cw;
+            while word_w > width && !word.is_empty() {
+                // Take as many chars of `word` as fit on a fresh line.
+                let mut take = Vec::new();
+                let mut w = 0usize;
+                while let Some(first) = word.first() {
+                    let fw = display_width(&first.text);
+                    if w + fw > width && !take.is_empty() {
+                        break;
+                    }
+                    w += fw;
+                    take.push(word.remove(0));
+                    if w >= width {
+                        break;
+                    }
+                }
+                word_w -= w;
+                flush_line(&mut lines, &mut take, &mut w);
+            }
+        }
+    }
+    // Commit the last word, wrapping to a new line if needed.
+    if !word.is_empty() {
+        if cur_w + space_w + word_w > width && !cur.is_empty() {
+            flush_line(&mut lines, &mut cur, &mut cur_w);
+            space.clear();
+        }
+        for s in space.drain(..) {
+            cur.push(s);
+        }
+        for s in word.drain(..) {
+            cur.push(s);
         }
     }
     for s in space.drain(..) {
@@ -343,12 +406,21 @@ pub fn render_markdown(source: &str, width: usize) -> Document {
                 }
             }
             Event::SoftBreak => {
-                if !in_table && !in_code {
+                if in_table {
+                    if let Some(cell) = table_cur_row.last_mut() {
+                        cell.push(Styled::new(" ", plain()));
+                    }
+                } else if !in_code {
                     block.push(" ", plain());
                 }
             }
             Event::HardBreak => {
-                if !in_table && !in_code {
+                if in_table {
+                    // Force a line break inside the current table cell.
+                    if let Some(cell) = table_cur_row.last_mut() {
+                        cell.push(Styled::new("\n", plain()));
+                    }
+                } else if !in_code {
                     flush_inline(&mut out, &mut block, width, &mut block_marker, block_indent);
                 }
             }
@@ -478,11 +550,12 @@ fn render_table(rows: &[Vec<Vec<Styled>>], aligns: &[Alignment], width: usize, o
         return;
     }
 
-    // per-column widths
+    // Per-column natural widths: the widest unwrapped line in each cell.
+    // Hard breaks inside a cell don't inflate the column width.
     let mut col_w = vec![0usize; ncols];
     for row in rows {
         for (ci, cell) in row.iter().enumerate() {
-            let w: usize = cell.iter().map(|r| display_width(&r.text)).sum();
+            let w = cell_natural_width(cell);
             if w > col_w[ci] {
                 col_w[ci] = w;
             }
@@ -527,36 +600,51 @@ fn render_table(rows: &[Vec<Vec<Styled>>], aligns: &[Alignment], width: usize, o
 
     for (ri, row) in rows.iter().enumerate() {
         let is_header = ri == 0;
-        let mut lruns: Vec<Styled> = Vec::new();
-        lruns.push(Styled::new("│", sepc));
+
+        // Wrap each cell to its column's inner width, producing one or more
+        // display lines per cell.
+        let mut wrapped_cells: Vec<Vec<Vec<Styled>>> = Vec::with_capacity(ncols);
         for (ci, &cw) in col_w.iter().enumerate() {
             let inner = cw.saturating_sub(2).max(1);
             let cell = row.get(ci).cloned().unwrap_or_default();
-            let mut packed = pack_cell(&cell, inner);
+            let mut cell_lines = wrap_cell(&cell, inner);
             if is_header {
-                for r in packed.iter_mut() {
-                    r.style.bold = true;
-                    if r.style.fg == Color::Reset || r.style.fg == Color::Unset {
-                        r.style.fg = header_style.fg;
+                for ln in cell_lines.iter_mut() {
+                    for r in ln.iter_mut() {
+                        r.style.bold = true;
+                        if r.style.fg == Color::Reset || r.style.fg == Color::Unset {
+                            r.style.fg = header_style.fg;
+                        }
                     }
                 }
             }
-            let content_w: usize = packed.iter().map(|r| display_width(&r.text)).sum();
-            let pad = inner.saturating_sub(content_w);
-            let align = aligns.get(ci).copied().unwrap_or(Alignment::None);
-            let (pl, pr) = match align {
-                Alignment::Right => (pad, 0),
-                Alignment::Center => (pad / 2, pad - pad / 2),
-                _ => (0, pad),
-            };
-            lruns.push(Styled::new(" ", plain()));
-            lruns.push(Styled::new(&" ".repeat(pl), plain()));
-            lruns.extend(packed);
-            lruns.push(Styled::new(&" ".repeat(pr), plain()));
-            lruns.push(Styled::new(" ", plain()));
-            lruns.push(Styled::new("│", sepc));
+            wrapped_cells.push(cell_lines);
         }
-        out.push(Line { runs: lruns });
+        let height = wrapped_cells.iter().map(|c| c.len()).max().unwrap_or(1);
+
+        for li in 0..height {
+            let mut lruns: Vec<Styled> = Vec::new();
+            lruns.push(Styled::new("│", sepc));
+            for (ci, &cw) in col_w.iter().enumerate() {
+                let inner = cw.saturating_sub(2).max(1);
+                let runs = wrapped_cells[ci].get(li).cloned().unwrap_or_default();
+                let content_w: usize = runs.iter().map(|r| display_width(&r.text)).sum();
+                let pad = inner.saturating_sub(content_w);
+                let align = aligns.get(ci).copied().unwrap_or(Alignment::None);
+                let (pl, pr) = match align {
+                    Alignment::Right => (pad, 0),
+                    Alignment::Center => (pad / 2, pad - pad / 2),
+                    _ => (0, pad),
+                };
+                lruns.push(Styled::new(" ", plain()));
+                lruns.push(Styled::new(&" ".repeat(pl), plain()));
+                lruns.extend(runs);
+                lruns.push(Styled::new(&" ".repeat(pr), plain()));
+                lruns.push(Styled::new(" ", plain()));
+                lruns.push(Styled::new("│", sepc));
+            }
+            out.push(Line { runs: lruns });
+        }
         if is_header {
             out.push(Line {
                 runs: vec![Styled::new(&header_div, sepc)],
@@ -572,28 +660,68 @@ fn render_table(rows: &[Vec<Vec<Styled>>], aligns: &[Alignment], width: usize, o
     });
 }
 
-/// Truncate/spill a cell's runs to fit exactly `cw` display columns.
-fn pack_cell(cell: &[Styled], cw: usize) -> Vec<Styled> {
-    let mut out: Vec<Styled> = Vec::new();
-    let mut w = 0usize;
-    'outer: for run in cell {
+/// The natural (unwrapped) width of a cell: the width of its widest line.
+fn cell_natural_width(cell: &[Styled]) -> usize {
+    let mut widest = 0usize;
+    let mut line_w = 0usize;
+    for run in cell {
         for ch in run.text.chars() {
-            let cwch = char_display_w(ch);
-            if w + cwch > cw {
-                break 'outer;
+            if ch == '\n' {
+                widest = widest.max(line_w);
+                line_w = 0;
+            } else {
+                line_w += char_display_w(ch);
             }
-            if let Some(last) = out.last_mut() {
-                if last.style == run.style {
-                    last.text.push(ch);
-                    w += cwch;
-                    continue;
-                }
-            }
-            out.push(Styled::new(&ch.to_string(), run.style));
-            w += cwch;
         }
     }
-    out
+    widest.max(line_w)
+}
+
+/// Wrap a cell's runs into display lines of at most `width` columns.
+/// '\n' in the cell (a hard break) forces a line break. Trailing spaces
+/// are trimmed from each line.
+fn wrap_cell(cell: &[Styled], width: usize) -> Vec<Vec<Styled>> {
+    let mut lines: Vec<Vec<Styled>> = Vec::new();
+    let mut seg: Vec<Styled> = Vec::new();
+
+    for run in cell {
+        for ch in run.text.chars() {
+            if ch == '\n' {
+                lines.extend(wrap_runs(&seg, width).into_iter().map(|l| l.runs));
+                seg.clear();
+            } else if let Some(last) = seg.last_mut() {
+                if last.style == run.style {
+                    last.text.push(ch);
+                } else {
+                    seg.push(Styled::new(&ch.to_string(), run.style));
+                }
+            } else {
+                seg.push(Styled::new(&ch.to_string(), run.style));
+            }
+        }
+    }
+    lines.extend(wrap_runs(&seg, width).into_iter().map(|l| l.runs));
+
+    for ln in lines.iter_mut() {
+        trim_line_end(ln);
+    }
+    if lines.is_empty() {
+        lines.push(Vec::new());
+    }
+    lines
+}
+
+/// Remove trailing spaces/tabs from a line's runs.
+fn trim_line_end(runs: &mut Vec<Styled>) {
+    while let Some(last) = runs.last_mut() {
+        let trimmed = last.text.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            runs.pop();
+        } else {
+            last.text = trimmed.to_string();
+            break;
+        }
+    }
 }
 
 fn table_border(left: char, junction: char, right: char, fill: char, col_w: &[usize]) -> String {
@@ -681,6 +809,63 @@ mod tests {
         assert!(
             lines.iter().any(|l| l.starts_with('╞') && l.ends_with('╡')),
             "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn wraps_long_cell_content_to_multiple_lines() {
+        let md = "| Col A | Col B |\n|---|---|\n| this is a very long cell content that should wrap instead of being cropped | short |\n| x | y |\n";
+        let doc = render_markdown(md, 40);
+        let lines: Vec<String> = doc.lines.iter().map(plain).collect();
+        // no cropping: all words must appear somewhere
+        for word in ["content", "cropped", "instead", "short"] {
+            assert!(lines.iter().any(|l| l.contains(word)), "missing {word}: {lines:?}");
+        }
+        // body row occupies more than one display line
+        let body: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with('│') && !l.contains("Col A"))
+            .collect();
+        assert!(body.len() >= 3, "expected multiline cell: {lines:?}");
+        // every row line has the same display width and fits the terminal
+        let w = display_width(body[0]);
+        for l in &lines {
+            assert!(display_width(l) <= 40, "too wide: {l:?}");
+        }
+        for l in &body {
+            assert_eq!(display_width(l), w, "uneven row width: {l:?}");
+        }
+    }
+
+    #[test]
+    fn hard_break_in_cell_forces_new_line() {
+        let md = "| A |\n|---|\n| one\\\ntwo |\n";
+        let doc = render_markdown(md, 40);
+        let lines: Vec<String> = doc.lines.iter().map(plain).collect();
+        assert!(lines.iter().any(|l| l.contains("one")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("two")), "{lines:?}");
+        for l in &lines {
+            assert!(display_width(l) <= 40, "too wide: {l:?}");
+        }
+    }
+
+    #[test]
+    fn splits_unbreakable_long_words_in_cells() {
+        let md = "| A | B |\n|---|---|\n| abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | x |\n";
+        let doc = render_markdown(md, 20);
+        let lines: Vec<String> = doc.lines.iter().map(plain).collect();
+        for l in &lines {
+            assert!(display_width(l) <= 20, "too wide: {l:?}");
+        }
+        // no content lost: concatenating the first column's text yields the original word
+        let first_col: String = lines
+            .iter()
+            .filter(|l| l.starts_with('│'))
+            .filter_map(|l| l.split('│').nth(1).map(|s| s.trim().to_string()))
+            .collect();
+        assert!(
+            first_col.contains("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            "{first_col}"
         );
     }
 

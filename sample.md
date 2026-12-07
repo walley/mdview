@@ -11,7 +11,7 @@ Tables are supported with column alignment:
 |:----------|:-------------|-------:|-------|
 | mdview    | Rust         |    133 | A console viewer |
 | opencode  | TypeScript   |    415 | coding agent |
-| bat       | Rust         | 49,362 | cat with wings |
+| bat       | Rust         | 49,362 | cat with wings and a looooong table cell content, we love cats|
 
 ## Lists
 
