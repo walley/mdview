@@ -136,8 +136,9 @@ fn wrap_runs(runs: &[Styled], width: usize) -> Vec<Line> {
                 space_w = 0;
             }
 
-            // The word outgrew the current line: move it to a fresh line.
-            if cur_w + word_w > width && !cur.is_empty() && word_w <= width {
+            // The word would outgrow the current line with this char: move it
+            // to a fresh line (only if the word itself fits on one line).
+            if cur_w + word_w + cw > width && !cur.is_empty() && word_w + cw <= width {
                 flush_line(&mut lines, &mut cur, &mut cur_w);
             }
 
@@ -867,6 +868,53 @@ mod tests {
             first_col.contains("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
             "{first_col}"
         );
+    }
+
+    #[test]
+    fn word_ending_at_width_boundary_does_not_overflow() {
+        // "a bbbbbb" with a narrow first column used to produce one extra
+        // display column, pushing the cell's right border one to the right.
+        let md = "| A | B |\n|---|---|\n| a bbbbbb | xxxxxxxxxxxxxx |\n";
+        let doc = render_markdown(md, 20);
+        let lines: Vec<String> = doc.lines.iter().map(plain).collect();
+        for l in &lines {
+            assert!(display_width(l) <= 20, "too wide ({}) {l:?}", display_width(l));
+        }
+        // all table lines must have equal display width
+        let widths: std::collections::BTreeSet<usize> = lines
+            .iter()
+            .filter(|l| !l.is_empty())
+            .map(|l| display_width(l))
+            .collect();
+        assert_eq!(widths.len(), 1, "uneven table widths: {lines:?}");
+    }
+
+    #[test]
+    fn exhaustive_wrap_width_check() {
+        // Brute-force small word-length combinations around the wrap boundary.
+        for w1 in 1..8usize {
+            for w2 in 1..8usize {
+                for w3 in 1..8usize {
+                    let text = format!(
+                        "{} {} {}",
+                        "a".repeat(w1),
+                        "b".repeat(w2),
+                        "c".repeat(w3)
+                    );
+                    let md = format!("| A | B |\n|---|---|\n| {text} | {} |\n", "x".repeat(30));
+                    for width in 20..30usize {
+                        let doc = render_markdown(&md, width);
+                        for line in &doc.lines {
+                            let p = plain(line);
+                            assert!(
+                                display_width(&p) <= width,
+                                "overflow w1={w1} w2={w2} w3={w3} width={width}: {p:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
